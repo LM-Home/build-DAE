@@ -13,10 +13,16 @@ on:
         description: '项目'
         required: false
         default: 'daeuniverse/dae'
+      force:
+        description: '忽略版本检查，强制重新构建'
+        required: false
+        type: boolean
+        default: false
  
 env:
   BRANCH: ${{ github.event.inputs.branch || 'main' }}
   WAREHOUSE: ${{ github.event.inputs.warehouse || 'daeuniverse/dae' }}
+  FORCE_BUILD: ${{ github.event.inputs.force || 'false' }}
         
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -27,7 +33,7 @@ jobs:
     strategy:
       matrix:
         platform: [ubuntu-latest]
-        go-version: [ '1.23.2' ]
+        go-version: [ '1.27.0' ]
     
     name: Build
     runs-on: ${{ matrix.platform }}
@@ -94,11 +100,15 @@ jobs:
           echo "newID=$newID" >> $GITHUB_ENV
           
           # 判断是否需要继续构建
-          if [ "$newID" = "$oldID" ] && [ -n "$oldID" ]; then
+          if [ "$newID" = "$oldID" ] && [ -n "$oldID" ] && [ "$FORCE_BUILD" != "true" ]; then
             echo "未检测到新版本，退出构建"
             echo "needs_build=false" >> $GITHUB_OUTPUT
           else
-            echo "检测到新版本，继续构建"
+            if [ "$FORCE_BUILD" = "true" ]; then
+              echo "强制重新构建"
+            else
+              echo "检测到新版本，继续构建"
+            fi
             echo "needs_build=true" >> $GITHUB_OUTPUT
           fi
           
@@ -107,27 +117,37 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go-version }}
+          cache: false
 
       - name: Build Go
         if: steps.version_check.outputs.needs_build == 'true'
         run: |
-          set +e
-          sudo apt-get update 
-          sudo apt-get install -y llvm-15 clang-15 git make
-          export CLANG=clang-15
+          set -euo pipefail
+
+          # ubuntu-latest 已切换到 Ubuntu 26.04，移除了 llvm-15/clang-15；上游现使用 clang-22/llvm-22 构建 eBPF
+          sudo apt-get update
+          sudo apt-get install -y clang-22 llvm-22 git make
           
           # 克隆仓库
           git clone https://github.com/${WAREHOUSE}.git -b ${BRANCH} dae
           
           # 执行构建
           cd dae
-          git submodule update --init
+          git submodule update --init --recursive
           # 构建amd64版
-          make OUTPUT=dae-${BRANCH}-amd64 GOARCH=amd64 GOFLAGS="-buildvcs=false" CC=clang CGO_ENABLED=0
+          make OUTPUT="dae-${BRANCH}-amd64" GOARCH=amd64 GOFLAGS="-buildvcs=false" CC=clang-22 CLANG=clang-22 STRIP=llvm-strip-22 CGO_ENABLED=0
           # 构建arm64版
-          make OUTPUT=dae-${BRANCH}-arm64 GOARCH=arm64 GOFLAGS="-buildvcs=false" CC=clang CGO_ENABLED=0
+          make OUTPUT="dae-${BRANCH}-arm64" GOARCH=arm64 GOFLAGS="-buildvcs=false" CC=clang-22 CLANG=clang-22 STRIP=llvm-strip-22 CGO_ENABLED=0
 
-          echo "DIR_NAME=$PWD" >> $GITHUB_ENV
+          # 确认可执行文件已实际生成，避免构建失败后继续发布空 Release
+          for arch in amd64 arm64; do
+            bin="dae-${BRANCH}-${arch}"
+            test -s "$bin"
+            file "$bin"
+            ls -lh "$bin"
+          done
+
+          echo "DIR_NAME=$PWD" >> "$GITHUB_ENV"
   
       - name: Bump Version and Push Tag
         if: steps.version_check.outputs.needs_build == 'true'
@@ -145,6 +165,7 @@ jobs:
         with:
           tag_name: ${{ steps.bump.outputs.new_tag }}
           files: ${{ env.DIR_NAME }}/dae-*
+          fail_on_unmatched_files: true
 
       - name: Update Stored Version ID
         if: steps.version_check.outputs.needs_build == 'true'
